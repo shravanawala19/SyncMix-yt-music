@@ -104,7 +104,7 @@ INTRO_SKIP_MAX_SEC = 8.0           # Cap intro-skip so we never skip past a real
 TARGET_LOUDNESS_RMS = 0.16         # Apple Sound-Check style target RMS loudness
 LOUDNESS_TRIM_MIN = 0.45           # Allow full -7 dB attenuation on very loud masters
 LOUDNESS_TRIM_MAX = 2.20           # Allow full +7 dB lift on quiet acoustic tracks (protected by soft limiter)
-CACHE_SCHEMA_VERSION = 2           # v2: pre-fader analyser, 50Hz autocorr BPM, mid-band 4096-FFT key
+CACHE_SCHEMA_VERSION = 3           # v3: spectral-whitened key, trap-aware 68-155 BPM, 4-beat barPhase
 
 # kckDeepak/AI-DJ-Mixing-System constants (generate_mixing_plan.py & mixing_engine.py)
 PRO_DJ_RAMP_STEPS = 32
@@ -360,6 +360,7 @@ INSPECT_JS = r"""
     let liveKey = '';
     let keyConfidence = 0;
     let beatPhase = -1;
+    let barPhase = -1;
     let vizBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
     if (video && !video.paused && video.readyState >= 2) {
@@ -420,6 +421,7 @@ INSPECT_JS = r"""
                     trackId: '',
                     timeBuf: new Float32Array(analyser.fftSize),
                     freqBuf: new Uint8Array(analyser.frequencyBinCount),
+                    floatFreqBuf: new Float32Array(analyser.frequencyBinCount),
                     prevLowSpec: null,
                     fluxRing: new Float32Array(500),
                     fluxIdx: 0,
@@ -430,6 +432,9 @@ INSPECT_JS = r"""
                     lowHist: [],
                     lastOnsetTs: 0,
                     lastBeatTrackTime: -1,
+                    downbeatTrackTime: -1,
+                    barOnsetCount: 0,
+                    barAccentEnergy: 0,
                     liveBpm: 0,
                     bpmConfidence: 0,
                     chroma: new Float64Array(12),
@@ -448,6 +453,9 @@ INSPECT_JS = r"""
                         this.lowHist = [];
                         this.lastOnsetTs = 0;
                         this.lastBeatTrackTime = -1;
+                        this.downbeatTrackTime = -1;
+                        this.barOnsetCount = 0;
+                        this.barAccentEnergy = 0;
                         this.liveBpm = 0;
                         this.bpmConfidence = 0;
                         this.chroma.fill(0);
@@ -513,7 +521,18 @@ INSPECT_JS = r"""
                             (nowMs - meter.lastOnsetTs) >= 260
                         ) {
                             meter.lastOnsetTs = nowMs;
-                            meter.lastBeatTrackTime = meter.video.currentTime || 0;
+                            const beatT = meter.video.currentTime || 0;
+                            meter.lastBeatTrackTime = beatT;
+                            // Anchor 4-beat bar downbeat to strongest kick accent in each 4-beat cycle
+                            meter.barOnsetCount++;
+                            if (meter.downbeatTrackTime < 0 || lowAvg > meter.barAccentEnergy * 1.08) {
+                                meter.downbeatTrackTime = beatT;
+                                meter.barAccentEnergy = lowAvg;
+                                meter.barOnsetCount = 0;
+                            } else if (meter.barOnsetCount >= 4) {
+                                meter.barAccentEnergy *= 0.90;
+                                meter.barOnsetCount = 0;
+                            }
                         }
 
                         meter.tickCount = (meter.tickCount + 1) % 50;
@@ -536,8 +555,8 @@ INSPECT_JS = r"""
                             }
                         }
 
-                        // Autocorrelation BPM comb-filter (once per second at 50 Hz, lags 19..40 -> 75..158 BPM)
-                        if (meter.tickCount === 0 && meter.fluxCount >= 150) {
+                        // Trap-aware autocorrelation BPM comb-filter (fast 1.8s lock at 90 frames, 68..158 BPM)
+                        if ((meter.tickCount === 0 || (meter.liveBpm === 0 && meter.tickCount === 25)) && meter.fluxCount >= 90) {
                             const N = meter.fluxCount;
                             const env = new Float32Array(N);
                             const start = (meter.fluxIdx - N + 500) % 500;
@@ -551,27 +570,30 @@ INSPECT_JS = r"""
                             for (let i = 0; i < N; i++) env[i] -= meanF;
 
                             const minLag = 19; // ~157.9 BPM at 50 Hz
-                            const maxLag = 42; // ~71.4 BPM at 50 Hz
+                            const maxLag = 44; // ~68.2 BPM at 50 Hz
+                            const rawCorr = new Float32Array(maxLag + 4);
+                            const calcLag = (lg) => {
+                                if (lg < 1 || lg >= N) return 0;
+                                let acc = 0;
+                                const lim = N - lg;
+                                for (let i = 0; i < lim; i++) acc += env[i] * env[i + lg];
+                                return acc / lim;
+                            };
+                            for (let lag = minLag - 1; lag <= maxLag + 1; lag++) {
+                                rawCorr[lag] = calcLag(lag);
+                            }
                             const scores = new Float32Array(maxLag + 2);
                             let bestLag = -1;
                             let bestScore = -1e9;
                             let sumScore = 0;
                             let cntScore = 0;
                             for (let lag = minLag; lag <= maxLag; lag++) {
-                                let acc = 0;
-                                const lim = N - lag;
-                                for (let i = 0; i < lim; i++) {
-                                    acc += env[i] * env[i + lag];
-                                }
-                                // Reinforce 2x beat period harmonic to prefer true quarter-note pulse
-                                if (lag * 2 < N) {
-                                    let acc2 = 0;
-                                    const lim2 = N - lag * 2;
-                                    for (let i = 0; i < lim2; i++) acc2 += env[i] * env[i + lag * 2];
-                                    acc = acc / lim + 0.5 * (acc2 / lim2);
-                                } else {
-                                    acc = acc / lim;
-                                }
+                                let acc = rawCorr[lag];
+                                if (lag * 2 < N) acc += 0.55 * calcLag(lag * 2);
+                                if (lag * 4 < N) acc += 0.25 * calcLag(lag * 4);
+                                // Suppress 3/4 dotted-eighth trap triplet false peaks
+                                const tripLag = Math.round(lag * 0.75);
+                                if (tripLag >= 10 && tripLag < N) acc -= 0.22 * Math.max(0, calcLag(tripLag));
                                 scores[lag] = acc;
                                 sumScore += Math.max(0, acc);
                                 cntScore++;
@@ -582,7 +604,6 @@ INSPECT_JS = r"""
                             }
                             const avgScore = sumScore / Math.max(1, cntScore);
                             if (bestLag > minLag && bestLag < maxLag && bestScore > 0.002) {
-                                // Parabolic interpolation around bestLag for sub-0.5-BPM resolution
                                 const sL = scores[bestLag - 1];
                                 const sC = scores[bestLag];
                                 const sR = scores[bestLag + 1];
@@ -590,10 +611,10 @@ INSPECT_JS = r"""
                                 const shift = Math.abs(denom) > 1e-6 ? 0.5 * (sL - sR) / denom : 0;
                                 const refinedLag = bestLag + Math.max(-0.5, Math.min(0.5, shift));
                                 let bpm = 3000.0 / refinedLag; // 50 Hz * 60s = 3000
-                                while (bpm < 75.0) bpm *= 2.0;
-                                while (bpm > 160.0) bpm /= 2.0;
+                                while (bpm < 68.0) bpm *= 2.0;
+                                while (bpm > 158.0) bpm /= 2.0;
                                 const ratio = avgScore > 1e-6 ? (bestScore / avgScore) : 1.0;
-                                const conf = Math.max(0.0, Math.min(1.0, (ratio - 1.2) / 2.2));
+                                const conf = Math.max(0.0, Math.min(1.0, (ratio - 1.15) / 2.2));
                                 if (conf >= 0.30) {
                                     meter.liveBpm = meter.liveBpm > 0
                                         ? (meter.liveBpm * 0.65 + bpm * 0.35)
@@ -603,17 +624,26 @@ INSPECT_JS = r"""
                             }
                         }
 
-                        // Real-time 12-bin harmonic mid-band (220Hz-2200Hz) chromagram key detector (5 Hz)
+                        // Spectral-whitened linear-power 12-bin chromagram key detector (220Hz-2400Hz, 5 Hz)
                         if (meter.tickCount % 10 === 0 && rms >= 0.015) {
-                            const fStart = Math.max(2, Math.floor(220 / binHz));
-                            const fEnd = Math.min(meter.freqBuf.length - 1, Math.ceil(2200 / binHz));
+                            meter.analyser.getFloatFrequencyData(meter.floatFreqBuf);
+                            const fStart = Math.max(4, Math.floor(220 / binHz));
+                            const fEnd = Math.min(meter.floatFreqBuf.length - 4, Math.ceil(2400 / binHz));
                             for (let b = fStart; b <= fEnd; b++) {
-                                const mag = meter.freqBuf[b];
-                                if (mag < 22) continue;
+                                const db = meter.floatFreqBuf[b];
+                                if (!isFinite(db) || db < -72) continue;
+                                const amp = Math.pow(10.0, db / 20.0);
+                                let floorSum = 0;
+                                for (let k = -2; k <= 2; k++) {
+                                    const d = meter.floatFreqBuf[b + k];
+                                    floorSum += (isFinite(d) && d > -100) ? Math.pow(10.0, d / 20.0) : 0;
+                                }
+                                const excess = amp - (floorSum / 5.0) * 1.15;
+                                if (excess <= 0) continue;
                                 const freq = b * binHz;
                                 const midi = Math.round(69 + 12 * Math.log2(freq / 440.0));
                                 const pc = ((midi % 12) + 12) % 12;
-                                meter.chroma[pc] += (mag / 255.0) * (mag / 255.0);
+                                meter.chroma[pc] += excess * excess;
                             }
                             meter.chromaFrames++;
                             if (meter.chromaFrames >= 12) {
@@ -682,10 +712,14 @@ INSPECT_JS = r"""
                 bpmConfidence = meter.bpmConfidence;
                 liveKey = meter.liveKey;
                 keyConfidence = meter.keyConfidence;
-                if (meter.liveBpm >= 70 && meter.lastBeatTrackTime >= 0) {
+                if (meter.liveBpm >= 68 && meter.lastBeatTrackTime >= 0) {
                     const beatPeriod = 60.0 / meter.liveBpm;
-                    const deltaBeat = (video.currentTime || 0) - meter.lastBeatTrackTime;
+                    const curT = video.currentTime || 0;
+                    const deltaBeat = curT - meter.lastBeatTrackTime;
                     beatPhase = (((deltaBeat / beatPeriod) % 1.0) + 1.0) % 1.0;
+                    const anchor = meter.downbeatTrackTime >= 0 ? meter.downbeatTrackTime : meter.lastBeatTrackTime;
+                    const deltaBar = curT - anchor;
+                    barPhase = ((((deltaBar / beatPeriod) % 4.0) + 4.0) % 4.0);
                 }
                 if (meter.vizBands) vizBands = meter.vizBands.slice();
                 audioReady = true;
@@ -711,6 +745,7 @@ INSPECT_JS = r"""
         liveKey,
         keyConfidence,
         beatPhase,
+        barPhase,
         vizBands,
         title,
         artist,
@@ -750,6 +785,7 @@ class DeckState:
     live_key: str = ""
     key_confidence: float = 0.0
     beat_phase: float = -1.0
+    bar_phase: float = -1.0
     title: str = "Play any song or playlist on YouTube Music"
     artist: str = ""
     video_id: str = ""
@@ -891,27 +927,33 @@ def compute_3band_vocal_eq(
     eq_strength: float,
     in_vocal_energy: float,
     out_vocal_energy: float,
+    vocal_duck_env: float | None = None,
 ) -> dict[str, float]:
-    """Compute Apple-AutoMix / DJ 3-band EQ bass-swap and vocal-safe mid ducking."""
+    """Compute Apple-AutoMix / DJ 3-band EQ bass-swap and dynamic vocal-safe mid ducking."""
     t = max(0.0, min(1.0, t))
     eq_strength = max(0.3, min(1.3, eq_strength))
 
-    # Clean bass swap at midpoint (t = 0.45 -> 0.60) so two kick drums never clash
-    if t < 0.45:
+    # Snappy bass swap centered at t = 0.48 (tighter than old 15% window to prevent bass hole)
+    if t < 0.44:
         swap = 0.0
-    elif t > 0.60:
+    elif t > 0.54:
         swap = 1.0
     else:
-        swap = (t - 0.45) / 0.15
+        swap = (t - 0.44) / 0.10
     smooth_swap = swap * swap * (3.0 - 2.0 * swap)
 
     out_low_db = -18.0 * smooth_swap * min(1.0, eq_strength)
     in_low_db = -18.0 * (1.0 - smooth_swap) * min(1.0, eq_strength)
 
-    # Vocal-safe mid ducking (1.2 kHz peaking) when both tracks have vocal energy
-    clash = min(1.0, max(0.0, (in_vocal_energy - 0.18) * 2.4)) * min(1.0, max(0.25, out_vocal_energy * 2.0))
-    out_mid_db = -6.5 * clash * min(1.0, t * 2.2) if t > 0.15 else 0.0
-    in_mid_db = -3.0 * (1.0 - t) * clash if t < 0.50 else 0.0
+    # Real-time envelope-followed vocal sidechain (1.1 kHz peaking) when provided
+    if vocal_duck_env is not None:
+        env = max(0.0, min(1.0, vocal_duck_env))
+        out_mid_db = -7.5 * env * min(1.0, t * 2.5) if t > 0.10 else 0.0
+        in_mid_db = -2.5 * (1.0 - t) * env if t < 0.45 else 0.0
+    else:
+        clash = min(1.0, max(0.0, (in_vocal_energy - 0.18) * 2.4)) * min(1.0, max(0.25, out_vocal_energy * 2.0))
+        out_mid_db = -6.5 * clash * min(1.0, t * 2.2) if t > 0.15 else 0.0
+        in_mid_db = -3.0 * (1.0 - t) * clash if t < 0.50 else 0.0
 
     # Gentle high-shelf air blend
     out_high_db = -4.0 * max(0.0, (t - 0.55) / 0.45)
@@ -972,7 +1014,7 @@ def compute_apple_automix_overlap(
 
 
 def is_large_bpm_gap(out_bpm: float, in_bpm: float) -> bool:
-    """Return True when BPM difference (>14% even after half/double time) shouldn't be stretched."""
+    """Return True when BPM difference (>18% even after half/double time) shouldn't be stretched."""
     if out_bpm <= 0 or in_bpm <= 0:
         return False
     best_diff = min(
@@ -980,7 +1022,7 @@ def is_large_bpm_gap(out_bpm: float, in_bpm: float) -> bool:
         abs(out_bpm - in_bpm * 2.0),
         abs(out_bpm * 2.0 - in_bpm),
     )
-    return (best_diff / max(1.0, out_bpm)) > 0.14
+    return (best_diff / max(1.0, out_bpm)) > 0.18
 
 
 def compute_beat_phase_nudge(out_phase: float, in_phase: float) -> float:
@@ -999,54 +1041,91 @@ def compute_apple_automix_step(
     t: float,
     out_phase: float = -1.0,
     in_phase: float = -1.0,
+    fade_duration: float = 16.0,
+    key_score: float = 0.5,
 ) -> dict[str, float | bool]:
-    """Compute Apple AutoMix gains, tempo lock + beat-phase snap, or Echo-Out fallback on big BPM gaps."""
+    """Compute Real-DJ Apple AutoMix: Club Up-Fader Plateau, 2-Beat HPF Crossover Bass Swap,
+    Beat-Phase Snap, and BPM-Synced Dotted-1/8th Echo on big BPM gaps or key clashes."""
     t = max(0.0, min(1.0, t))
     smooth_t = t * t * (3.0 - 2.0 * t)
+    eff_bpm = out_bpm if out_bpm >= 60.0 else 120.0
+    delay_sec = max(0.18, min(0.75, (60.0 / eff_bpm) * 0.75))
     big_gap = is_large_bpm_gap(out_bpm, in_bpm)
+
+    # 2-beat steep HPF crossover bass swap centered at t = 0.48
+    swap_half = min(0.06, max(0.025, (60.0 / eff_bpm) / max(4.0, fade_duration)))
+    if t <= 0.48 - swap_half:
+        swap_u = 0.0
+    elif t >= 0.48 + swap_half:
+        swap_u = 1.0
+    else:
+        swap_u = (t - (0.48 - swap_half)) / (2.0 * swap_half)
+    swap_s = swap_u * swap_u * (3.0 - 2.0 * swap_u)
+    in_hpf_hz = 135.0 * (1.0 - swap_s) + 20.0 * swap_s
+    out_hpf_hz = 20.0 * (1.0 - swap_s) + 145.0 * swap_s
 
     if big_gap:
         # Smart fallback for big BPM gaps (e.g. ballad -> EDM):
-        # Natural 1.0x tempo (no awkward stretching) + gentle ambient echo-out & soft LPF
-        out_gain = max(0.0, math.cos(min(1.0, smooth_t * 1.15) * math.pi * 0.5))
+        # Natural 1.0x tempo + BPM-locked 3/4-beat echo-out & soft LPF wash
+        out_gain = max(0.0, math.cos(min(1.0, smooth_t * 1.12) * math.pi * 0.5))
         in_gain = math.sin(max(0.0, (smooth_t - 0.12) / 0.88) * math.pi * 0.5)
-        out_lpf_hz = 16000.0 * (1.0 - smooth_t) + 4200.0 * smooth_t
-        echo_wet = 0.36 * math.sin(smooth_t * math.pi)
+        out_lpf_hz = 16000.0 * (1.0 - smooth_t) + 3800.0 * smooth_t
+        echo_wet = 0.34 * math.sin(smooth_t * math.pi)
         return {
             "out_gain": max(0.0, min(1.0, out_gain)),
             "in_gain": max(0.0, min(1.0, in_gain)),
             "out_rate": 1.0,
             "in_rate": 1.0,
             "out_lpf_hz": out_lpf_hz,
+            "out_hpf_hz": out_hpf_hz,
+            "in_hpf_hz": in_hpf_hz,
             "echo_wet": echo_wet,
+            "delay_sec": delay_sec,
             "echo_fallback": True,
         }
 
-    out_gain = math.cos(smooth_t * math.pi * 0.5)
-    in_gain = math.sin(smooth_t * math.pi * 0.5)
+    # Club DJ Up-Fader Plateau: keep outgoing groove full while incoming highs/mids layer in
+    if smooth_t < 0.48:
+        u = smooth_t / 0.48
+        out_gain = 1.0 - 0.08 * u
+        in_gain = 0.85 * math.sin(u * math.pi * 0.5)
+    else:
+        u = (smooth_t - 0.48) / 0.52
+        out_gain = 0.92 * math.cos(u * math.pi * 0.5)
+        in_gain = 0.85 + 0.15 * u
 
     out_rate = 1.0
     in_rate = 1.0
     if out_bpm > 0 and in_bpm > 0:
-        # Match nearest half/double-time equivalent BPM when appropriate
         eff_in_bpm = in_bpm
         if abs(out_bpm - in_bpm * 2.0) < abs(out_bpm - eff_in_bpm):
             eff_in_bpm = in_bpm * 2.0
         elif abs(out_bpm * 2.0 - in_bpm) < abs(out_bpm - eff_in_bpm):
             eff_in_bpm = in_bpm * 0.5
         target_bpm = out_bpm * (1.0 - smooth_t) + eff_in_bpm * smooth_t
-        out_rate = max(0.94, min(1.06, target_bpm / out_bpm))
-        in_rate = max(0.94, min(1.06, target_bpm / eff_in_bpm))
+        out_rate = max(0.92, min(1.08, target_bpm / out_bpm))
+        in_rate = max(0.92, min(1.08, target_bpm / eff_in_bpm))
         if t < 0.65:
-            in_rate = max(0.93, min(1.07, in_rate + compute_beat_phase_nudge(out_phase, in_phase)))
+            in_rate = max(0.91, min(1.09, in_rate + compute_beat_phase_nudge(out_phase, in_phase)))
+
+    # Adaptive harmonic clash cushion: subtle BPM-locked echo + gentle LPF only when keys clash
+    if key_score < 0.0:
+        echo_wet = 0.18 * math.sin(smooth_t * math.pi)
+        out_lpf_hz = 18000.0 * (1.0 - smooth_t) + 8500.0 * smooth_t
+    else:
+        echo_wet = 0.0
+        out_lpf_hz = 20000.0
 
     return {
         "out_gain": max(0.0, min(1.0, out_gain)),
         "in_gain": max(0.0, min(1.0, in_gain)),
         "out_rate": out_rate,
         "in_rate": in_rate,
-        "out_lpf_hz": 20000.0,
-        "echo_wet": 0.0,
+        "out_lpf_hz": out_lpf_hz,
+        "out_hpf_hz": out_hpf_hz,
+        "in_hpf_hz": in_hpf_hz,
+        "echo_wet": echo_wet,
+        "delay_sec": delay_sec,
         "echo_fallback": False,
     }
 
@@ -1547,6 +1626,18 @@ class CrossfaderWindow(QMainWindow):
         self.intro_skip_done = False
         self.intro_silence_elapsed = 0.0
         self.intro_skip_hops = 0
+        self.vocal_duck_env = 0.0
+        self.downbeat_hold_done = False
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self.scout_done_ids: set[str] = set()
+        self.vocal_duck_env = 0.0
+        self.downbeat_hold_done = False
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self.scout_done_ids: set[str] = set()
         self.track_cache = TrackCache()
         self.settings_store = SettingsStore()
         self.manual_mix_pending = False
@@ -2086,6 +2177,7 @@ class CrossfaderWindow(QMainWindow):
         mid_db: float = 0.0,
         high_db: float = 0.0,
         trim_gain: float = 1.0,
+        delay_sec: float | None = None,
     ):
         lpf_hz = max(400.0, min(20000.0, lpf_hz))
         hpf_hz = max(20.0, min(1000.0, hpf_hz))
@@ -2094,6 +2186,11 @@ class CrossfaderWindow(QMainWindow):
         mid_db = max(-12.0, min(6.0, mid_db))
         high_db = max(-12.0, min(6.0, high_db))
         trim_gain = max(LOUDNESS_TRIM_MIN, min(LOUDNESS_TRIM_MAX, trim_gain))
+        delay_js = (
+            f" fx.delay.delayTime.setTargetAtTime({max(0.12, min(1.0, delay_sec)):.3f}, now, 0.03);"
+            if delay_sec is not None
+            else ""
+        )
         js = (
             "(() => {"
             " const v = document.querySelector('video');"
@@ -2125,7 +2222,7 @@ class CrossfaderWindow(QMainWindow):
             "   const hpf = (fx && fx.hpf) || ctx.createBiquadFilter(); hpf.type = 'highpass';"
             "   const lpf = (fx && fx.lpf) || ctx.createBiquadFilter(); lpf.type = 'lowpass';"
             "   const lowEq = (fx && fx.lowEq) || ctx.createBiquadFilter(); lowEq.type = 'lowshelf'; lowEq.frequency.value = 220;"
-            "   const midEq = (fx && fx.midEq) || ctx.createBiquadFilter(); midEq.type = 'peaking'; midEq.frequency.value = 1200; midEq.Q.value = 0.8;"
+            "   const midEq = (fx && fx.midEq) || ctx.createBiquadFilter(); midEq.type = 'peaking'; midEq.frequency.value = 1100; midEq.Q.value = 1.1;"
             "   const highEq = (fx && fx.highEq) || ctx.createBiquadFilter(); highEq.type = 'highshelf'; highEq.frequency.value = 4000;"
             "   const trim = (fx && fx.trim) || ctx.createGain();"
             "   const dryGain = (fx && fx.dryGain) || ctx.createGain();"
@@ -2160,6 +2257,7 @@ class CrossfaderWindow(QMainWindow):
             f" fx.trim.gain.setTargetAtTime({trim_gain:.3f}, now, 0.04);"
             f" fx.echoWet.gain.setTargetAtTime({echo_wet:.3f}, now, 0.03);"
             f" fx.dryGain.gain.setTargetAtTime({max(0.35, 1.0 - echo_wet * 0.65):.3f}, now, 0.03);"
+            + delay_js +
             "})();"
         )
         self.decks[deck_id].page().runJavaScript(js)
@@ -2282,7 +2380,7 @@ class CrossfaderWindow(QMainWindow):
             INSPECT_JS,
             lambda res: self._handle_deck_info("A", res),
         )
-        if self.states["B"].cued_video_id or self.is_fading:
+        if self.states["B"].cued_video_id or self.is_fading or self.scout_video_id:
             self.decks["B"].page().runJavaScript(
                 INSPECT_JS,
                 lambda res: self._handle_deck_info("B", res),
@@ -2317,6 +2415,8 @@ class CrossfaderWindow(QMainWindow):
         st.key_confidence = float(res.get("keyConfidence", 0.0) or 0.0)
         raw_phase = res.get("beatPhase", -1.0)
         st.beat_phase = float(raw_phase) if raw_phase is not None else -1.0
+        raw_bar = res.get("barPhase", -1.0)
+        st.bar_phase = float(raw_bar) if raw_bar is not None else -1.0
         st.title = str(res.get("title", "") or "")
         st.artist = str(res.get("artist", "") or "")
         st.video_id = str(res.get("videoId", "") or "")
@@ -2391,6 +2491,15 @@ class CrossfaderWindow(QMainWindow):
             self.time_lbl.setText("0:00 / 0:00")
             self.progress.setValue(0)
 
+    def _stop_bpm_scout(self, mark_done: bool = True):
+        if self.scout_video_id and mark_done:
+            self.scout_done_ids.add(self.scout_video_id)
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self._set_deck_volume("B", 0.0, sync_player=True)
+        self._pause_deck("B")
+
     def _preload_outgoing_tail(self):
         act = self.states["A"]
         tail = self.states["B"]
@@ -2398,6 +2507,38 @@ class CrossfaderWindow(QMainWindow):
             return
 
         smart_fade = self._get_target_outro_window(act)
+
+        # Fast 4-second muted BPM Pre-Cue Scout on idle Deck B for uncached next song
+        if self.scout_video_id:
+            if (
+                not self._is_apple_automix()
+                or act.remaining <= smart_fade + 16.0
+                or (time.monotonic() - self.scout_started_ts) > 10.0
+            ):
+                self._stop_bpm_scout(mark_done=True)
+            else:
+                return
+        elif (
+            self._is_apple_automix()
+            and act.next_video_id
+            and act.next_video_id != act.video_id
+            and act.next_video_id not in self.scout_done_ids
+            and float(self.track_cache.get(act.next_video_id).get("bpm", 0.0) or 0.0) < 68.0
+            and act.current_time >= 6.0
+            and act.remaining > smart_fade + 20.0
+        ):
+            self.scout_video_id = act.next_video_id
+            self.scout_stage = "loading"
+            self.scout_started_ts = time.monotonic()
+            tail.cued_video_id = ""
+            tail.cue_ready = False
+            tail.warm_running = False
+            self._set_deck_volume("B", 0.0, sync_player=True)
+            self._set_deck_playback_rate("B", 1.0, force=True)
+            self._set_badge("Pre-cueing next BPM...", "#141415", "#a1a1a6")
+            self.decks["B"].setUrl(QUrl(f"{YTM_URL}/watch?v={act.next_video_id}"))
+            return
+
         if (
             act.current_time >= 2.0
             and act.remaining > 3.0
@@ -2417,6 +2558,35 @@ class CrossfaderWindow(QMainWindow):
             self.decks["B"].setUrl(QUrl(f"{YTM_URL}/watch?v={act.video_id}"))
 
     def _handle_tail_deck_poll(self, tail: DeckState):
+        if self.scout_video_id and not self.is_fading:
+            self._set_deck_volume("B", 0.0)
+            if tail.video_id == self.scout_video_id and not tail.is_ad and tail.has_video and tail.duration > 15.0:
+                if self.scout_stage == "loading":
+                    sample_pos = min(35.0, tail.duration * 0.28)
+                    self._seek_deck("B", sample_pos)
+                    self._play_deck("B")
+                    self.scout_stage = "sampling"
+                    self.scout_started_ts = time.monotonic()
+                elif self.scout_stage == "sampling":
+                    if tail.paused:
+                        self._play_deck("B")
+                    elapsed = time.monotonic() - self.scout_started_ts
+                    if tail.live_bpm >= 68.0 and tail.bpm_confidence >= 0.35:
+                        self.track_cache.update_track(
+                            self.scout_video_id,
+                            bpm=tail.live_bpm,
+                            bpm_conf=tail.bpm_confidence,
+                            key=tail.live_key,
+                            key_conf=tail.key_confidence,
+                            loudness=tail.loudness_rms,
+                            title=tail.title,
+                        )
+                    if (tail.live_bpm >= 68.0 and tail.bpm_confidence >= 0.45 and elapsed >= 2.2) or elapsed >= 4.2:
+                        self.track_cache.save()
+                        self._stop_bpm_scout(mark_done=True)
+            self._update_poll_cadence()
+            return
+
         if self.is_fading or not tail.cued_video_id:
             self._update_poll_cadence()
             return
@@ -2531,6 +2701,18 @@ class CrossfaderWindow(QMainWindow):
         self.intro_skip_done = False
         self.intro_silence_elapsed = 0.0
         self.intro_skip_hops = 0
+        self.vocal_duck_env = 0.0
+        self.downbeat_hold_done = False
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self.scout_done_ids: set[str] = set()
+        self.vocal_duck_env = 0.0
+        self.downbeat_hold_done = False
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self.scout_done_ids: set[str] = set()
 
         self.is_fading = True
         self.incoming_started = False
@@ -2608,16 +2790,16 @@ class CrossfaderWindow(QMainWindow):
         QTimer.singleShot(25, self._mute_and_advance_main_deck)
 
         if self._is_apple_automix():
+            bpm_tag = f"{int(round(self.out_bpm))}→{int(round(self.in_bpm))} BPM"
             if trigger_reason == "silence":
-                badge = f"Apple AutoMix (Silence, {self.fade_duration:.1f}s)"
+                badge = f"Apple AutoMix · {bpm_tag} (Silence)"
             elif trigger_reason == "outro_drop":
-                badge = f"Apple AutoMix (Outro Drop, {self.fade_duration:.1f}s)"
+                badge = f"Apple AutoMix · {bpm_tag} (Outro)"
             elif is_large_bpm_gap(self.out_bpm, self.in_bpm):
-                badge = f"Apple AutoMix (Echo Fade, {self.fade_duration:.1f}s)"
+                badge = f"Apple AutoMix · {bpm_tag} Echo"
             else:
-                key_tag = "Match" if self.pro_key_score >= 0.8 else ("Clash" if self.pro_key_score < 0 else "Blend")
-                badge = f"Apple AutoMix ({self.out_key}->{self.in_key} {key_tag}, {self.fade_duration:.1f}s)"
-            self._active_fade_badge = (badge, "#4a1525", "#ff5e7e")
+                badge = f"Apple AutoMix · {bpm_tag} Locked"
+            self._active_fade_badge = (badge, "#141415", "#ff4d6d")
         elif trigger_reason == "silence":
             badge = f"Silence Mix ({self.fade_duration:.1f}s)"
             self._active_fade_badge = (badge, "#0f3a4a", "#38bdf8")
@@ -2707,8 +2889,38 @@ class CrossfaderWindow(QMainWindow):
                     next_pos = min(INTRO_SKIP_MAX_SEC, act.current_time + INTRO_SKIP_STEP_SEC)
                     self._seek_deck("A", next_pos)
 
+        # 4-Beat Downbeat Hold (Apple AutoMix): snap incoming Beat 1 onto outgoing Bar 1
+        downbeat_holding = False
+        if (
+            self._is_apple_automix()
+            and new_track_loaded
+            and not act.is_ad
+            and not intro_skipping
+            and not self.incoming_started
+            and not self.downbeat_hold_done
+            and tail.bar_phase >= 0.0
+            and self.wait_for_incoming_elapsed < 2.6
+        ):
+            eff_bpm = self.out_bpm if self.out_bpm >= 60.0 else 120.0
+            beats_to_bar = (4.0 - tail.bar_phase) % 4.0
+            sec_to_bar = beats_to_bar * (60.0 / eff_bpm)
+            if tail.bar_phase <= 0.18 or tail.bar_phase >= 3.88:
+                self.downbeat_hold_done = True
+                if act.paused:
+                    self._play_deck("A")
+            elif 0.06 <= sec_to_bar <= 1.55:
+                downbeat_holding = True
+                if not act.paused:
+                    self._pause_deck("A")
+            else:
+                self.downbeat_hold_done = True
+
         incoming_ready = bool(
-            new_track_loaded and not act.paused and act.current_time >= 0.25 and not intro_skipping
+            new_track_loaded
+            and not act.paused
+            and act.current_time >= 0.25
+            and not intro_skipping
+            and not downbeat_holding
         )
         if incoming_ready:
             self.incoming_started = True
@@ -2727,18 +2939,26 @@ class CrossfaderWindow(QMainWindow):
             self._play_deck("B")
             self._set_badge(*self._active_fade_badge)
 
-        if not incoming_ready and not self.incoming_started and self.wait_for_incoming_elapsed < 2.2:
+        if not incoming_ready and not self.incoming_started and self.wait_for_incoming_elapsed < 2.6:
             self.wait_for_incoming_elapsed += 0.05
             self._set_deck_volume("B", 1.0)
             if self.wait_for_incoming_elapsed >= 0.05:
                 self._set_deck_volume("A", 0.0)
             if new_track_loaded and not act.is_ad:
                 if self._is_apple_automix():
-                    am0 = compute_apple_automix_step(self.out_bpm, self.in_bpm, 0.0)
+                    am0 = compute_apple_automix_step(
+                        self.out_bpm,
+                        self.in_bpm,
+                        0.0,
+                        fade_duration=self.fade_duration,
+                        key_score=self.pro_key_score,
+                    )
                     self._set_deck_playback_rate(
                         "A", am0["in_rate"], force=not self.incoming_rate_synced
                     )
-                    self._set_pro_dj_fx("A", 20000.0, 20.0, 0.0, low_db=-18.0)
+                    self._set_pro_dj_fx(
+                        "A", 20000.0, am0["in_hpf_hz"], 0.0, low_db=-18.0
+                    )
                     self.incoming_rate_synced = True
                 elif self._is_github_automix():
                     _, in_rate_0 = compute_automix_playback_rates(
@@ -2760,6 +2980,7 @@ class CrossfaderWindow(QMainWindow):
             if (
                 new_track_loaded
                 and act.paused
+                and not downbeat_holding
                 and int(round(self.wait_for_incoming_elapsed / 0.05)) % 4 == 0
             ):
                 self._play_deck("A")
@@ -2773,10 +2994,26 @@ class CrossfaderWindow(QMainWindow):
 
         if self._is_apple_automix():
             am = compute_apple_automix_step(
-                self.out_bpm, self.in_bpm, t, tail.beat_phase, act.beat_phase
+                self.out_bpm,
+                self.in_bpm,
+                t,
+                tail.beat_phase,
+                act.beat_phase,
+                fade_duration=self.fade_duration,
+                key_score=self.pro_key_score,
             )
             out_gain, in_gain = am["out_gain"], am["in_gain"]
-            eq = compute_3band_vocal_eq(t, 1.0, act.mid_energy, tail.mid_energy)
+            # Real-time envelope-followed vocal sidechain (50ms attack / 250ms release)
+            raw_clash = (
+                max(0.0, min(1.0, (act.mid_energy - 0.16) * 2.6))
+                * max(0.0, min(1.0, (tail.mid_energy - 0.14) * 2.4))
+            )
+            alpha = 0.62 if raw_clash > self.vocal_duck_env else 0.18
+            self.vocal_duck_env += (raw_clash - self.vocal_duck_env) * alpha
+
+            eq = compute_3band_vocal_eq(
+                t, 1.0, act.mid_energy, tail.mid_energy, vocal_duck_env=self.vocal_duck_env
+            )
             cached_in_loud = float(self.track_cache.get(act.video_id).get("loudness", 0.0) or 0.0)
             in_loud = act.loudness_rms if act.loudness_rms >= 0.015 else cached_in_loud
             raw_trim = compute_loudness_trim(self.out_loudness, in_loud)
@@ -2785,18 +3022,30 @@ class CrossfaderWindow(QMainWindow):
 
             self._set_deck_playback_rate("B", am["out_rate"])
             self._set_pro_dj_fx(
-                "B", am["out_lpf_hz"], 20.0, am["echo_wet"],
-                low_db=eq["out_low_db"], mid_db=eq["out_mid_db"], high_db=eq["out_high_db"],
+                "B",
+                am["out_lpf_hz"],
+                am["out_hpf_hz"],
+                am["echo_wet"],
+                low_db=eq["out_low_db"],
+                mid_db=eq["out_mid_db"],
+                high_db=eq["out_high_db"],
+                delay_sec=am["delay_sec"],
             )
             if incoming_ready and not act.is_ad:
                 force_sync = not self.incoming_rate_synced
                 self._set_deck_playback_rate("A", am["in_rate"], force=force_sync)
                 self._set_pro_dj_fx(
-                    "A", 20000.0, 20.0, 0.0,
-                    low_db=eq["in_low_db"], mid_db=eq["in_mid_db"], high_db=eq["in_high_db"],
+                    "A",
+                    20000.0,
+                    am["in_hpf_hz"],
+                    0.0,
+                    low_db=eq["in_low_db"],
+                    mid_db=eq["in_mid_db"],
+                    high_db=eq["in_high_db"],
                     trim_gain=in_trim,
                 )
                 self.incoming_rate_synced = True
+            self.release_start_rate = am["in_rate"]
         elif self._is_github_automix():
             out_gain, in_gain = compute_vertex_automix_gains(t)
             out_rate, in_rate = compute_automix_playback_rates(
@@ -2871,9 +3120,18 @@ class CrossfaderWindow(QMainWindow):
         self.is_fading = False
         self.incoming_started = False
         self.fade_paused_by_user = False
+        self.vocal_duck_env = 0.0
+        self.downbeat_hold_done = False
+        self.scout_video_id = ""
+        self.scout_stage = ""
+        self.scout_started_ts = 0.0
+        self.scout_done_ids: set[str] = set()
         self.silence_tracker.reset()
         self._update_poll_cadence()
-        if self._is_github_automix() and abs(self.release_start_rate - 1.0) > 0.005:
+        if (
+            (self._is_github_automix() or self._is_apple_automix())
+            and abs(self.release_start_rate - 1.0) > 0.005
+        ):
             interval_ms = int(round((TEMPO_RELEASE_SECONDS / RELEASE_CONTROL_POINTS) * 1000))
             self.release_step = 0
             self._set_badge(
