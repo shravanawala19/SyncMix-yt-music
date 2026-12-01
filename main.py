@@ -776,6 +776,7 @@ class SilenceTracker:
     silence_elapsed: float = 0.0
     outro_drop_elapsed: float = 0.0
     body_avg_rms: float = 0.0
+    vocal_avg_mid: float = 0.0
     trigger_kind: str = ""
     last_track_time: float = 0.0
     last_poll_ts: float = 0.0
@@ -786,6 +787,7 @@ class SilenceTracker:
         self.silence_elapsed = 0.0
         self.outro_drop_elapsed = 0.0
         self.body_avg_rms = 0.0
+        self.vocal_avg_mid = 0.0
         self.trigger_kind = ""
         self.last_track_time = 0.0
         self.last_poll_ts = 0.0
@@ -824,13 +826,19 @@ class SilenceTracker:
 
         if st.audio_rms >= AUDIBLE_CONFIRM_RMS:
             self.heard_audio = True
-            # Track rolling chorus/body loudness during main body of song
+            # Track rolling chorus/body loudness & vocal-band energy during main body of song
             if st.current_time < st.duration * OUTRO_DROP_MIN_PROGRESS:
                 self.body_avg_rms = (
                     self.body_avg_rms * 0.90 + st.audio_rms * 0.10
                     if self.body_avg_rms > 0.0
                     else st.audio_rms
                 )
+                if st.mid_energy > 0.05:
+                    self.vocal_avg_mid = (
+                        self.vocal_avg_mid * 0.92 + st.mid_energy * 0.08
+                        if self.vocal_avg_mid > 0.0
+                        else st.mid_energy
+                    )
 
         if not self.heard_audio:
             self.silence_elapsed = 0.0
@@ -891,27 +899,33 @@ def compute_3band_vocal_eq(
     eq_strength: float,
     in_vocal_energy: float,
     out_vocal_energy: float,
+    vocal_duck_env: float | None = None,
 ) -> dict[str, float]:
-    """Compute Apple-AutoMix / DJ 3-band EQ bass-swap and vocal-safe mid ducking."""
+    """Compute Apple-AutoMix / DJ 3-band EQ bass-swap and dynamic vocal-safe mid ducking."""
     t = max(0.0, min(1.0, t))
     eq_strength = max(0.3, min(1.3, eq_strength))
 
-    # Clean bass swap at midpoint (t = 0.45 -> 0.60) so two kick drums never clash
-    if t < 0.45:
+    # Clean bass swap at midpoint (t = 0.44 -> 0.58) so two kick drums never clash
+    if t < 0.44:
         swap = 0.0
-    elif t > 0.60:
+    elif t > 0.58:
         swap = 1.0
     else:
-        swap = (t - 0.45) / 0.15
+        swap = (t - 0.44) / 0.14
     smooth_swap = swap * swap * (3.0 - 2.0 * swap)
 
     out_low_db = -18.0 * smooth_swap * min(1.0, eq_strength)
     in_low_db = -18.0 * (1.0 - smooth_swap) * min(1.0, eq_strength)
 
     # Vocal-safe mid ducking (1.2 kHz peaking) when both tracks have vocal energy
-    clash = min(1.0, max(0.0, (in_vocal_energy - 0.18) * 2.4)) * min(1.0, max(0.25, out_vocal_energy * 2.0))
-    out_mid_db = -6.5 * clash * min(1.0, t * 2.2) if t > 0.15 else 0.0
-    in_mid_db = -3.0 * (1.0 - t) * clash if t < 0.50 else 0.0
+    if vocal_duck_env is not None:
+        env = max(0.0, min(1.0, vocal_duck_env))
+        out_mid_db = -6.8 * env * min(1.0, t * 2.4) if t > 0.10 else 0.0
+        in_mid_db = -2.2 * (1.0 - t) * env if t < 0.45 else 0.0
+    else:
+        clash = min(1.0, max(0.0, (in_vocal_energy - 0.18) * 2.4)) * min(1.0, max(0.25, out_vocal_energy * 2.0))
+        out_mid_db = -6.5 * clash * min(1.0, t * 2.2) if t > 0.15 else 0.0
+        in_mid_db = -3.0 * (1.0 - t) * clash if t < 0.50 else 0.0
 
     # Gentle high-shelf air blend
     out_high_db = -4.0 * max(0.0, (t - 0.55) / 0.45)
@@ -999,55 +1013,72 @@ def compute_apple_automix_step(
     t: float,
     out_phase: float = -1.0,
     in_phase: float = -1.0,
+    key_score: float = 0.5,
 ) -> dict[str, float | bool]:
-    """Compute Apple AutoMix gains, tempo lock + beat-phase snap, or Echo-Out fallback on big BPM gaps."""
+    """Compute Studio Reverb + Frequency-Melt Apple AutoMix blend without BPM speed warping."""
     t = max(0.0, min(1.0, t))
     smooth_t = t * t * (3.0 - 2.0 * t)
     big_gap = is_large_bpm_gap(out_bpm, in_bpm)
 
-    if big_gap:
-        # Smart fallback for big BPM gaps (e.g. ballad -> EDM):
-        # Natural 1.0x tempo (no awkward stretching) + gentle ambient echo-out & soft LPF
-        out_gain = max(0.0, math.cos(min(1.0, smooth_t * 1.15) * math.pi * 0.5))
-        in_gain = math.sin(max(0.0, (smooth_t - 0.12) / 0.88) * math.pi * 0.5)
-        out_lpf_hz = 16000.0 * (1.0 - smooth_t) + 4200.0 * smooth_t
-        echo_wet = 0.36 * math.sin(smooth_t * math.pi)
-        return {
-            "out_gain": max(0.0, min(1.0, out_gain)),
-            "in_gain": max(0.0, min(1.0, in_gain)),
-            "out_rate": 1.0,
-            "in_rate": 1.0,
-            "out_lpf_hz": out_lpf_hz,
-            "echo_wet": echo_wet,
-            "echo_fallback": True,
-        }
-
-    out_gain = math.cos(smooth_t * math.pi * 0.5)
-    in_gain = math.sin(smooth_t * math.pi * 0.5)
-
+    # 1. Natural 1.0x speed (micro +-1.5% nudge ONLY when BPMs are already within 3%)
     out_rate = 1.0
     in_rate = 1.0
     if out_bpm > 0 and in_bpm > 0:
-        # Match nearest half/double-time equivalent BPM when appropriate
         eff_in_bpm = in_bpm
-        if abs(out_bpm - in_bpm * 2.0) < abs(out_bpm - eff_in_bpm):
-            eff_in_bpm = in_bpm * 2.0
-        elif abs(out_bpm * 2.0 - in_bpm) < abs(out_bpm - eff_in_bpm):
-            eff_in_bpm = in_bpm * 0.5
-        target_bpm = out_bpm * (1.0 - smooth_t) + eff_in_bpm * smooth_t
-        out_rate = max(0.94, min(1.06, target_bpm / out_bpm))
-        in_rate = max(0.94, min(1.06, target_bpm / eff_in_bpm))
-        if t < 0.65:
-            in_rate = max(0.93, min(1.07, in_rate + compute_beat_phase_nudge(out_phase, in_phase)))
+        for cand in (in_bpm, in_bpm * 2.0, in_bpm * 0.5):
+            if abs(out_bpm - cand) < abs(out_bpm - eff_in_bpm):
+                eff_in_bpm = cand
+        rel_diff = abs(out_bpm - eff_in_bpm) / max(1.0, out_bpm)
+        if rel_diff <= 0.03:
+            target_bpm = out_bpm * (1.0 - smooth_t) + eff_in_bpm * smooth_t
+            out_rate = max(0.985, min(1.015, target_bpm / out_bpm))
+            in_rate = max(0.985, min(1.015, target_bpm / eff_in_bpm))
+
+    # 2. "Swell-Under, Melt-Out" Volume Curve (no midpoint energy dip)
+    if smooth_t < 0.48:
+        u = smooth_t / 0.48
+        out_gain = 1.0 - 0.07 * u
+        in_gain = 0.82 * (u * u * (3.0 - 2.0 * u))
+    else:
+        u = (smooth_t - 0.48) / 0.52
+        out_gain = 0.93 * math.cos(u * math.pi * 0.5)
+        in_gain = 0.82 + 0.18 * math.sin(u * math.pi * 0.5)
+
+    # 3. True Sub-Bass Separation (140 Hz HPF crossover across t = 0.44 -> 0.58)
+    if t <= 0.44:
+        sub_s = 0.0
+    elif t >= 0.58:
+        sub_s = 1.0
+    else:
+        sub_u = (t - 0.44) / 0.14
+        sub_s = sub_u * sub_u * (3.0 - 2.0 * sub_u)
+    in_hpf_hz = 140.0 * (1.0 - sub_s) + 20.0 * sub_s
+    out_hpf_hz = 20.0 * (1.0 - sub_s) + 150.0 * sub_s
+
+    # 4. High-Frequency Drum / Hi-Hat Melt (19 kHz -> 3.4 kHz LPF across t = 0.36 -> 1.0)
+    if t <= 0.36:
+        lp_s = 0.0
+    else:
+        lp_u = min(1.0, (t - 0.36) / 0.64)
+        lp_s = lp_u * lp_u * (3.0 - 2.0 * lp_u)
+    out_lpf_hz = 19000.0 * (1.0 - lp_s) + 3400.0 * lp_s
+
+    # 5. Warm Studio Reverb Glue (lush 2.2s stereo hall wash, zero clattering delay repeats)
+    peak_rev = 0.42 if (big_gap or key_score < 0.0) else 0.30
+    rev_env = math.sin(pow(smooth_t, 0.85) * math.pi)
+    reverb_wet = round(peak_rev * rev_env, 3)
 
     return {
         "out_gain": max(0.0, min(1.0, out_gain)),
         "in_gain": max(0.0, min(1.0, in_gain)),
         "out_rate": out_rate,
         "in_rate": in_rate,
-        "out_lpf_hz": 20000.0,
+        "out_lpf_hz": round(out_lpf_hz, 1),
+        "out_hpf_hz": round(out_hpf_hz, 1),
+        "in_hpf_hz": round(in_hpf_hz, 1),
         "echo_wet": 0.0,
-        "echo_fallback": False,
+        "reverb_wet": reverb_wet,
+        "echo_fallback": bool(big_gap),
     }
 
 
@@ -1547,6 +1578,7 @@ class CrossfaderWindow(QMainWindow):
         self.intro_skip_done = False
         self.intro_silence_elapsed = 0.0
         self.intro_skip_hops = 0
+        self.vocal_duck_env = 0.0
         self.track_cache = TrackCache()
         self.settings_store = SettingsStore()
         self.manual_mix_pending = False
@@ -2086,6 +2118,7 @@ class CrossfaderWindow(QMainWindow):
         mid_db: float = 0.0,
         high_db: float = 0.0,
         trim_gain: float = 1.0,
+        reverb_wet: float = 0.0,
     ):
         lpf_hz = max(400.0, min(20000.0, lpf_hz))
         hpf_hz = max(20.0, min(1000.0, hpf_hz))
@@ -2094,6 +2127,7 @@ class CrossfaderWindow(QMainWindow):
         mid_db = max(-12.0, min(6.0, mid_db))
         high_db = max(-12.0, min(6.0, high_db))
         trim_gain = max(LOUDNESS_TRIM_MIN, min(LOUDNESS_TRIM_MAX, trim_gain))
+        reverb_wet = max(0.0, min(0.70, reverb_wet))
         js = (
             "(() => {"
             " const v = document.querySelector('video');"
@@ -2122,6 +2156,23 @@ class CrossfaderWindow(QMainWindow):
             "    window.__syncmixMixGain = mixGain; window.__syncmixLimiter = limiter;"
             "   }"
             "   if (!v.__syncmixAdMuted) { v.muted = false; v.volume = 1.0; }"
+            "   if (!window.__syncmixReverbBuf || window.__syncmixReverbBuf.sampleRate !== ctx.sampleRate) {"
+            "    const sr = ctx.sampleRate || 48000;"
+            "    const len = Math.floor(sr * 2.2);"
+            "    const pre = Math.floor(sr * 0.018);"
+            "    const ir = ctx.createBuffer(2, len, sr);"
+            "    for (let ch = 0; ch < 2; ch++) {"
+            "     const d = ir.getChannelData(ch);"
+            "     let lp = 0.0;"
+            "     for (let i = pre; i < len; i++) {"
+            "      const decay = Math.pow(1.0 - (i - pre) / (len - pre), 2.6);"
+            "      const raw = (Math.random() * 2.0 - 1.0) * decay * 0.55;"
+            "      lp = lp * 0.72 + raw * 0.28;"
+            "      d[i] = lp;"
+            "     }"
+            "    }"
+            "    window.__syncmixReverbBuf = ir;"
+            "   }"
             "   const hpf = (fx && fx.hpf) || ctx.createBiquadFilter(); hpf.type = 'highpass';"
             "   const lpf = (fx && fx.lpf) || ctx.createBiquadFilter(); lpf.type = 'lowpass';"
             "   const lowEq = (fx && fx.lowEq) || ctx.createBiquadFilter(); lowEq.type = 'lowshelf'; lowEq.frequency.value = 220;"
@@ -2133,20 +2184,27 @@ class CrossfaderWindow(QMainWindow):
             "   const fb = (fx && fx.fb) || ctx.createGain(); fb.gain.value = " + f"{PRO_DJ_ECHO_DECAY:.2f}" + ";"
             "   const echoLpf = (fx && fx.echoLpf) || ctx.createBiquadFilter(); echoLpf.type = 'lowpass'; echoLpf.frequency.value = 3200;"
             "   const echoWet = (fx && fx.echoWet) || ctx.createGain();"
+            "   const revHpf = (fx && fx.revHpf) || ctx.createBiquadFilter(); revHpf.type = 'highpass'; revHpf.frequency.value = 180;"
+            "   const convolver = (fx && fx.convolver) || ctx.createConvolver();"
+            "   if (!convolver.buffer) convolver.buffer = window.__syncmixReverbBuf;"
+            "   const revLpf = (fx && fx.revLpf) || ctx.createBiquadFilter(); revLpf.type = 'lowpass'; revLpf.frequency.value = 3600;"
+            "   const reverbWet = (fx && fx.reverbWet) || ctx.createGain();"
             "   if (!fx) {"
             "    hpf.frequency.value = 20; lpf.frequency.value = 20000;"
             "    lowEq.gain.value = 0; midEq.gain.value = 0; highEq.gain.value = 0;"
-            "    trim.gain.value = 1.0; dryGain.gain.value = 1.0; echoWet.gain.value = 0.0;"
+            "    trim.gain.value = 1.0; dryGain.gain.value = 1.0; echoWet.gain.value = 0.0; reverbWet.gain.value = 0.0;"
             "    hpf.connect(lpf); lpf.connect(lowEq); lowEq.connect(midEq); midEq.connect(highEq);"
             "    highEq.connect(trim); trim.connect(dryGain); dryGain.connect(mixGain);"
             "    lpf.connect(delay); delay.connect(echoLpf); echoLpf.connect(fb); fb.connect(delay);"
             "    echoLpf.connect(echoWet); echoWet.connect(mixGain);"
+            "    lpf.connect(revHpf); revHpf.connect(convolver); convolver.connect(revLpf);"
+            "    revLpf.connect(reverbWet); reverbWet.connect(mixGain);"
             "   }"
             "   src.connect(hpf);"
             "   if (window.__syncmixMeter && window.__syncmixMeter.video === v && window.__syncmixMeter.analyser) {"
             "    try { src.connect(window.__syncmixMeter.analyser); } catch (e) {}"
             "   }"
-            "   fx = { video: v, ctx, src, hpf, lpf, lowEq, midEq, highEq, trim, dryGain, delay, fb, echoLpf, echoWet };"
+            "   fx = { video: v, ctx, src, hpf, lpf, lowEq, midEq, highEq, trim, dryGain, delay, fb, echoLpf, echoWet, revHpf, convolver, revLpf, reverbWet };"
             "   window.__syncmixProFx = fx;"
             "  } catch (e) { return; }"
             " }"
@@ -2159,7 +2217,8 @@ class CrossfaderWindow(QMainWindow):
             f" fx.highEq.gain.setTargetAtTime({high_db:.2f}, now, 0.03);"
             f" fx.trim.gain.setTargetAtTime({trim_gain:.3f}, now, 0.04);"
             f" fx.echoWet.gain.setTargetAtTime({echo_wet:.3f}, now, 0.03);"
-            f" fx.dryGain.gain.setTargetAtTime({max(0.35, 1.0 - echo_wet * 0.65):.3f}, now, 0.03);"
+            f" if (fx.reverbWet) fx.reverbWet.gain.setTargetAtTime({reverb_wet:.3f}, now, 0.04);"
+            f" fx.dryGain.gain.setTargetAtTime({max(0.35, 1.0 - echo_wet * 0.65 - reverb_wet * 0.28):.3f}, now, 0.03);"
             "})();"
         )
         self.decks[deck_id].page().runJavaScript(js)
@@ -2176,6 +2235,7 @@ class CrossfaderWindow(QMainWindow):
             " if (fx.midEq) fx.midEq.gain.setTargetAtTime(0.0, now, 0.02);"
             " if (fx.highEq) fx.highEq.gain.setTargetAtTime(0.0, now, 0.02);"
             " if (fx.trim) fx.trim.gain.setTargetAtTime(1.0, now, 0.03);"
+            " if (fx.reverbWet) fx.reverbWet.gain.setTargetAtTime(0.0, now, 0.03);"
             " fx.echoWet.gain.setTargetAtTime(0.0, now, 0.02);"
             " fx.dryGain.gain.setTargetAtTime(1.0, now, 0.02);"
             "})();"
@@ -2493,6 +2553,16 @@ class CrossfaderWindow(QMainWindow):
             self.manual_mix_pending = False
             self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="manual")
         elif act.remaining <= smart_fade and act.remaining > 0.2:
+            # Wait for strong final chorus vocals to dip into outro before melting in (with safe floor)
+            vocal_floor = max(9.5, smart_fade * 0.55)
+            vocal_thresh = max(0.24, self.silence_tracker.vocal_avg_mid * 0.92)
+            if (
+                self._is_apple_automix()
+                and act.remaining > vocal_floor
+                and act.audio_ready
+                and act.mid_energy > vocal_thresh
+            ):
+                return
             self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="time")
         elif (
             self.silence_cb.isChecked()
@@ -2531,6 +2601,7 @@ class CrossfaderWindow(QMainWindow):
         self.intro_skip_done = False
         self.intro_silence_elapsed = 0.0
         self.intro_skip_hops = 0
+        self.vocal_duck_env = 0.0
 
         self.is_fading = True
         self.incoming_started = False
@@ -2613,7 +2684,7 @@ class CrossfaderWindow(QMainWindow):
             elif trigger_reason == "outro_drop":
                 badge = f"Apple AutoMix (Outro Drop, {self.fade_duration:.1f}s)"
             elif is_large_bpm_gap(self.out_bpm, self.in_bpm):
-                badge = f"Apple AutoMix (Echo Fade, {self.fade_duration:.1f}s)"
+                badge = f"Apple AutoMix (Studio Wash, {self.fade_duration:.1f}s)"
             else:
                 key_tag = "Match" if self.pro_key_score >= 0.8 else ("Clash" if self.pro_key_score < 0 else "Blend")
                 badge = f"Apple AutoMix ({self.out_key}->{self.in_key} {key_tag}, {self.fade_duration:.1f}s)"
@@ -2734,11 +2805,13 @@ class CrossfaderWindow(QMainWindow):
                 self._set_deck_volume("A", 0.0)
             if new_track_loaded and not act.is_ad:
                 if self._is_apple_automix():
-                    am0 = compute_apple_automix_step(self.out_bpm, self.in_bpm, 0.0)
+                    am0 = compute_apple_automix_step(
+                        self.out_bpm, self.in_bpm, 0.0, key_score=self.pro_key_score
+                    )
                     self._set_deck_playback_rate(
                         "A", am0["in_rate"], force=not self.incoming_rate_synced
                     )
-                    self._set_pro_dj_fx("A", 20000.0, 20.0, 0.0, low_db=-18.0)
+                    self._set_pro_dj_fx("A", 20000.0, am0["in_hpf_hz"], 0.0, low_db=-18.0)
                     self.incoming_rate_synced = True
                 elif self._is_github_automix():
                     _, in_rate_0 = compute_automix_playback_rates(
@@ -2773,10 +2846,23 @@ class CrossfaderWindow(QMainWindow):
 
         if self._is_apple_automix():
             am = compute_apple_automix_step(
-                self.out_bpm, self.in_bpm, t, tail.beat_phase, act.beat_phase
+                self.out_bpm,
+                self.in_bpm,
+                t,
+                tail.beat_phase,
+                act.beat_phase,
+                key_score=self.pro_key_score,
             )
             out_gain, in_gain = am["out_gain"], am["in_gain"]
-            eq = compute_3band_vocal_eq(t, 1.0, act.mid_energy, tail.mid_energy)
+            raw_clash = (
+                max(0.0, min(1.0, (act.mid_energy - 0.16) * 2.6))
+                * max(0.0, min(1.0, (tail.mid_energy - 0.14) * 2.4))
+            )
+            alpha = 0.60 if raw_clash > self.vocal_duck_env else 0.18
+            self.vocal_duck_env += (raw_clash - self.vocal_duck_env) * alpha
+            eq = compute_3band_vocal_eq(
+                t, 1.0, act.mid_energy, tail.mid_energy, vocal_duck_env=self.vocal_duck_env
+            )
             cached_in_loud = float(self.track_cache.get(act.video_id).get("loudness", 0.0) or 0.0)
             in_loud = act.loudness_rms if act.loudness_rms >= 0.015 else cached_in_loud
             raw_trim = compute_loudness_trim(self.out_loudness, in_loud)
@@ -2785,16 +2871,28 @@ class CrossfaderWindow(QMainWindow):
 
             self._set_deck_playback_rate("B", am["out_rate"])
             self._set_pro_dj_fx(
-                "B", am["out_lpf_hz"], 20.0, am["echo_wet"],
-                low_db=eq["out_low_db"], mid_db=eq["out_mid_db"], high_db=eq["out_high_db"],
+                "B",
+                am["out_lpf_hz"],
+                am["out_hpf_hz"],
+                am["echo_wet"],
+                low_db=eq["out_low_db"],
+                mid_db=eq["out_mid_db"],
+                high_db=eq["out_high_db"],
+                reverb_wet=am["reverb_wet"],
             )
             if incoming_ready and not act.is_ad:
                 force_sync = not self.incoming_rate_synced
                 self._set_deck_playback_rate("A", am["in_rate"], force=force_sync)
                 self._set_pro_dj_fx(
-                    "A", 20000.0, 20.0, 0.0,
-                    low_db=eq["in_low_db"], mid_db=eq["in_mid_db"], high_db=eq["in_high_db"],
+                    "A",
+                    20000.0,
+                    am["in_hpf_hz"],
+                    0.0,
+                    low_db=eq["in_low_db"],
+                    mid_db=eq["in_mid_db"],
+                    high_db=eq["in_high_db"],
                     trim_gain=in_trim,
+                    reverb_wet=0.0,
                 )
                 self.incoming_rate_synced = True
         elif self._is_github_automix():
@@ -2871,6 +2969,7 @@ class CrossfaderWindow(QMainWindow):
         self.is_fading = False
         self.incoming_started = False
         self.fade_paused_by_user = False
+        self.vocal_duck_env = 0.0
         self.silence_tracker.reset()
         self._update_poll_cadence()
         if self._is_github_automix() and abs(self.release_start_rate - 1.0) > 0.005:
