@@ -917,15 +917,15 @@ def compute_3band_vocal_eq(
     out_low_db = -18.0 * smooth_swap * min(1.0, eq_strength)
     in_low_db = -18.0 * (1.0 - smooth_swap) * min(1.0, eq_strength)
 
-    # Vocal-safe mid ducking (1.2 kHz peaking) when both tracks have vocal energy
+    # Vocal-safe mid ducking (1.1 kHz peaking) when both tracks have vocal energy
     if vocal_duck_env is not None:
         env = max(0.0, min(1.0, vocal_duck_env))
-        out_mid_db = -6.8 * env * min(1.0, t * 2.4) if t > 0.10 else 0.0
-        in_mid_db = -2.2 * (1.0 - t) * env if t < 0.45 else 0.0
+        out_mid_db = -10.0 * env * min(1.0, t * 2.5) if t > 0.08 else 0.0
+        in_mid_db = -3.5 * (1.0 - t) * env if t < 0.45 else 0.0
     else:
-        clash = min(1.0, max(0.0, (in_vocal_energy - 0.18) * 2.4)) * min(1.0, max(0.25, out_vocal_energy * 2.0))
-        out_mid_db = -6.5 * clash * min(1.0, t * 2.2) if t > 0.15 else 0.0
-        in_mid_db = -3.0 * (1.0 - t) * clash if t < 0.50 else 0.0
+        clash = min(1.0, max(0.0, (in_vocal_energy - 0.08) * 4.2)) * min(1.0, max(0.25, out_vocal_energy * 3.5))
+        out_mid_db = -8.5 * clash * min(1.0, t * 2.2) if t > 0.12 else 0.0
+        in_mid_db = -3.5 * (1.0 - t) * clash if t < 0.48 else 0.0
 
     # Gentle high-shelf air blend
     out_high_db = -4.0 * max(0.0, (t - 0.55) / 0.45)
@@ -1015,58 +1015,66 @@ def compute_apple_automix_step(
     in_phase: float = -1.0,
     key_score: float = 0.5,
 ) -> dict[str, float | bool]:
-    """Compute Studio Reverb + Frequency-Melt Apple AutoMix blend without BPM speed warping."""
+    """Compute Apple AutoMix: real +-8% beatmatch + phase snap, vocal-pocket swell,
+    150Hz sub-bass HPF crossover, hi-hat LPF melt, normalized hall reverb + BPM-synced echo."""
     t = max(0.0, min(1.0, t))
     smooth_t = t * t * (3.0 - 2.0 * t)
+    eff_bpm = out_bpm if out_bpm >= 60.0 else 120.0
+    delay_sec = max(0.18, min(0.75, (60.0 / eff_bpm) * 0.75))
     big_gap = is_large_bpm_gap(out_bpm, in_bpm)
 
-    # 1. Natural 1.0x speed (micro +-1.5% nudge ONLY when BPMs are already within 3%)
+    # 1. Real DJ beat matching (+-8% tempo lock + +-4% kick phase snap) when BPMs are compatible
     out_rate = 1.0
     in_rate = 1.0
-    if out_bpm > 0 and in_bpm > 0:
+    if not big_gap and out_bpm > 0 and in_bpm > 0:
         eff_in_bpm = in_bpm
         for cand in (in_bpm, in_bpm * 2.0, in_bpm * 0.5):
             if abs(out_bpm - cand) < abs(out_bpm - eff_in_bpm):
                 eff_in_bpm = cand
-        rel_diff = abs(out_bpm - eff_in_bpm) / max(1.0, out_bpm)
-        if rel_diff <= 0.03:
-            target_bpm = out_bpm * (1.0 - smooth_t) + eff_in_bpm * smooth_t
-            out_rate = max(0.985, min(1.015, target_bpm / out_bpm))
-            in_rate = max(0.985, min(1.015, target_bpm / eff_in_bpm))
+        target_bpm = out_bpm * (1.0 - smooth_t) + eff_in_bpm * smooth_t
+        out_rate = max(0.92, min(1.08, target_bpm / out_bpm))
+        in_rate = max(0.92, min(1.08, target_bpm / eff_in_bpm))
+        if t < 0.70:
+            in_rate = max(0.90, min(1.10, in_rate + compute_beat_phase_nudge(out_phase, in_phase) * 1.25))
 
-    # 2. "Swell-Under, Melt-Out" Volume Curve (no midpoint energy dip)
-    if smooth_t < 0.48:
-        u = smooth_t / 0.48
-        out_gain = 1.0 - 0.07 * u
-        in_gain = 0.82 * (u * u * (3.0 - 2.0 * u))
+    # 2. Vocal-safe "Tuck-Under, Melt-Out" volume curve (keeps incoming tucked under outgoing vocals)
+    if smooth_t < 0.44:
+        u = smooth_t / 0.44
+        out_gain = 1.0 - 0.10 * u
+        in_gain = 0.58 * (u * u * (3.0 - 2.0 * u))
     else:
-        u = (smooth_t - 0.48) / 0.52
-        out_gain = 0.93 * math.cos(u * math.pi * 0.5)
-        in_gain = 0.82 + 0.18 * math.sin(u * math.pi * 0.5)
+        u = (smooth_t - 0.44) / 0.56
+        out_gain = 0.90 * math.cos(u * math.pi * 0.5)
+        in_gain = 0.58 + 0.42 * math.sin(u * math.pi * 0.5)
 
-    # 3. True Sub-Bass Separation (140 Hz HPF crossover across t = 0.44 -> 0.58)
-    if t <= 0.44:
+    # 3. True Sub-Bass Separation (150 Hz HPF crossover across t = 0.42 -> 0.56)
+    if t <= 0.42:
         sub_s = 0.0
-    elif t >= 0.58:
+    elif t >= 0.56:
         sub_s = 1.0
     else:
-        sub_u = (t - 0.44) / 0.14
+        sub_u = (t - 0.42) / 0.14
         sub_s = sub_u * sub_u * (3.0 - 2.0 * sub_u)
-    in_hpf_hz = 140.0 * (1.0 - sub_s) + 20.0 * sub_s
+    in_hpf_hz = 150.0 * (1.0 - sub_s) + 20.0 * sub_s
     out_hpf_hz = 20.0 * (1.0 - sub_s) + 150.0 * sub_s
 
-    # 4. High-Frequency Drum / Hi-Hat Melt (19 kHz -> 3.4 kHz LPF across t = 0.36 -> 1.0)
-    if t <= 0.36:
+    # 4. High-Frequency Drum / Hi-Hat Melt (18 kHz -> 2.4 kHz LPF across t = 0.30 -> 1.0)
+    if t <= 0.30:
         lp_s = 0.0
     else:
-        lp_u = min(1.0, (t - 0.36) / 0.64)
+        lp_u = min(1.0, (t - 0.30) / 0.70)
         lp_s = lp_u * lp_u * (3.0 - 2.0 * lp_u)
-    out_lpf_hz = 19000.0 * (1.0 - lp_s) + 3400.0 * lp_s
+    out_lpf_hz = 18000.0 * (1.0 - lp_s) + 2400.0 * lp_s
 
-    # 5. Warm Studio Reverb Glue (lush 2.2s stereo hall wash, zero clattering delay repeats)
-    peak_rev = 0.42 if (big_gap or key_score < 0.0) else 0.30
-    rev_env = math.sin(pow(smooth_t, 0.85) * math.pi)
+    # 5. Audible Studio Hall Reverb + BPM-Synced Echo Tail
+    wash_mode = big_gap or key_score < 0.0
+    peak_rev = 0.65 if wash_mode else 0.48
+    rev_env = math.sin(pow(smooth_t, 0.80) * math.pi)
     reverb_wet = round(peak_rev * rev_env, 3)
+
+    peak_echo = 0.34 if wash_mode else 0.18
+    echo_env = math.sin(max(0.0, (smooth_t - 0.25) / 0.75) * math.pi) if smooth_t > 0.25 else 0.0
+    echo_wet = round(peak_echo * echo_env, 3)
 
     return {
         "out_gain": max(0.0, min(1.0, out_gain)),
@@ -1076,8 +1084,9 @@ def compute_apple_automix_step(
         "out_lpf_hz": round(out_lpf_hz, 1),
         "out_hpf_hz": round(out_hpf_hz, 1),
         "in_hpf_hz": round(in_hpf_hz, 1),
-        "echo_wet": 0.0,
+        "echo_wet": echo_wet,
         "reverb_wet": reverb_wet,
+        "delay_sec": delay_sec,
         "echo_fallback": bool(big_gap),
     }
 
@@ -2119,6 +2128,7 @@ class CrossfaderWindow(QMainWindow):
         high_db: float = 0.0,
         trim_gain: float = 1.0,
         reverb_wet: float = 0.0,
+        delay_sec: float | None = None,
     ):
         lpf_hz = max(400.0, min(20000.0, lpf_hz))
         hpf_hz = max(20.0, min(1000.0, hpf_hz))
@@ -2127,7 +2137,12 @@ class CrossfaderWindow(QMainWindow):
         mid_db = max(-12.0, min(6.0, mid_db))
         high_db = max(-12.0, min(6.0, high_db))
         trim_gain = max(LOUDNESS_TRIM_MIN, min(LOUDNESS_TRIM_MAX, trim_gain))
-        reverb_wet = max(0.0, min(0.70, reverb_wet))
+        reverb_wet = max(0.0, min(0.75, reverb_wet))
+        delay_js = (
+            f" fx.delay.delayTime.setTargetAtTime({max(0.12, min(1.0, delay_sec)):.3f}, now, 0.03);"
+            if delay_sec is not None
+            else ""
+        )
         js = (
             "(() => {"
             " const v = document.querySelector('video');"
@@ -2164,12 +2179,16 @@ class CrossfaderWindow(QMainWindow):
             "    for (let ch = 0; ch < 2; ch++) {"
             "     const d = ir.getChannelData(ch);"
             "     let lp = 0.0;"
+            "     let peak = 1e-5;"
             "     for (let i = pre; i < len; i++) {"
-            "      const decay = Math.pow(1.0 - (i - pre) / (len - pre), 2.6);"
-            "      const raw = (Math.random() * 2.0 - 1.0) * decay * 0.55;"
-            "      lp = lp * 0.72 + raw * 0.28;"
+            "      const decay = Math.pow(1.0 - (i - pre) / (len - pre), 2.2);"
+            "      const raw = (Math.random() * 2.0 - 1.0) * decay;"
+            "      lp = lp * 0.65 + raw * 0.35;"
             "      d[i] = lp;"
+            "      if (Math.abs(lp) > peak) peak = Math.abs(lp);"
             "     }"
+            "     const norm = 0.85 / peak;"
+            "     for (let i = pre; i < len; i++) d[i] *= norm;"
             "    }"
             "    window.__syncmixReverbBuf = ir;"
             "   }"
@@ -2219,6 +2238,7 @@ class CrossfaderWindow(QMainWindow):
             f" fx.echoWet.gain.setTargetAtTime({echo_wet:.3f}, now, 0.03);"
             f" if (fx.reverbWet) fx.reverbWet.gain.setTargetAtTime({reverb_wet:.3f}, now, 0.04);"
             f" fx.dryGain.gain.setTargetAtTime({max(0.35, 1.0 - echo_wet * 0.65 - reverb_wet * 0.28):.3f}, now, 0.03);"
+            + delay_js +
             "})();"
         )
         self.decks[deck_id].page().runJavaScript(js)
@@ -2855,8 +2875,8 @@ class CrossfaderWindow(QMainWindow):
             )
             out_gain, in_gain = am["out_gain"], am["in_gain"]
             raw_clash = (
-                max(0.0, min(1.0, (act.mid_energy - 0.16) * 2.6))
-                * max(0.0, min(1.0, (tail.mid_energy - 0.14) * 2.4))
+                max(0.0, min(1.0, (act.mid_energy - 0.08) * 4.5))
+                * max(0.0, min(1.0, (tail.mid_energy - 0.08) * 4.2))
             )
             alpha = 0.60 if raw_clash > self.vocal_duck_env else 0.18
             self.vocal_duck_env += (raw_clash - self.vocal_duck_env) * alpha
@@ -2879,6 +2899,7 @@ class CrossfaderWindow(QMainWindow):
                 mid_db=eq["out_mid_db"],
                 high_db=eq["out_high_db"],
                 reverb_wet=am["reverb_wet"],
+                delay_sec=am["delay_sec"],
             )
             if incoming_ready and not act.is_ad:
                 force_sync = not self.incoming_rate_synced
@@ -2895,6 +2916,7 @@ class CrossfaderWindow(QMainWindow):
                     reverb_wet=0.0,
                 )
                 self.incoming_rate_synced = True
+            self.release_start_rate = am["in_rate"]
         elif self._is_github_automix():
             out_gain, in_gain = compute_vertex_automix_gains(t)
             out_rate, in_rate = compute_automix_playback_rates(
@@ -2972,7 +2994,10 @@ class CrossfaderWindow(QMainWindow):
         self.vocal_duck_env = 0.0
         self.silence_tracker.reset()
         self._update_poll_cadence()
-        if self._is_github_automix() and abs(self.release_start_rate - 1.0) > 0.005:
+        if (
+            (self._is_github_automix() or self._is_apple_automix())
+            and abs(self.release_start_rate - 1.0) > 0.005
+        ):
             interval_ms = int(round((TEMPO_RELEASE_SECONDS / RELEASE_CONTROL_POINTS) * 1000))
             self.release_step = 0
             self._set_badge(
