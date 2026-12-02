@@ -17,8 +17,8 @@ import sys
 import time
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPolygonF, QShortcut
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
@@ -1280,6 +1280,127 @@ class MiniVisualizerWidget(QWidget):
         painter.end()
 
 
+def compute_best_mix_time(duration: float, smart_fade: float, bpm: float = 0.0) -> float:
+    """Compute the optimal timestamp to press Mix Now, aligned to a 4-bar phrase when BPM is known."""
+    if duration <= 10.0:
+        return 0.0
+    raw_mix = max(0.0, duration - max(4.0, smart_fade))
+    if bpm >= 70.0:
+        phrase_sec = (60.0 / bpm) * 16.0
+        snapped = round(raw_mix / phrase_sec) * phrase_sec
+        min_t = duration * 0.50
+        max_t = max(min_t, duration - 6.0)
+        if min_t <= snapped <= max_t and abs(snapped - raw_mix) <= phrase_sec * 0.45:
+            return snapped
+    return raw_mix
+
+
+class TimelineBar(QWidget):
+    """Slim 4px playback rail with a Best Mix Now marker and sweet-spot zone."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setMouseTracking(True)
+        self.current_time: float = 0.0
+        self.duration: float = 0.0
+        self.best_mix_time: float = 0.0
+        self.mix_window_sec: float = 0.0
+        self.in_sweet_spot: bool = False
+        self.is_fading: bool = False
+
+    def setState(
+        self,
+        current_time: float,
+        duration: float,
+        best_mix_time: float,
+        mix_window_sec: float,
+        is_fading: bool,
+    ) -> None:
+        self.current_time = max(0.0, current_time)
+        self.duration = max(0.0, duration)
+        self.best_mix_time = max(0.0, best_mix_time)
+        self.mix_window_sec = max(0.0, mix_window_sec)
+        self.is_fading = is_fading
+        sweet_len = max(5.0, min(self.mix_window_sec * 0.45, 8.0))
+        self.in_sweet_spot = (
+            not is_fading
+            and self.duration > 10.0
+            and self.best_mix_time > 0.0
+            and (self.best_mix_time - 2.0) <= self.current_time <= (self.best_mix_time + sweet_len)
+        )
+        if self.duration > 10.0 and self.best_mix_time > 0.0:
+            if self.in_sweet_spot:
+                self.setToolTip("Perfect Mix Window! Press Mix Now (Ctrl+M)")
+            elif self.current_time < self.best_mix_time:
+                wait_s = max(0.0, self.best_mix_time - self.current_time)
+                self.setToolTip(
+                    f"Best Mix Now marker: {fmt_time(self.best_mix_time)} (in {fmt_time(wait_s)})"
+                )
+            else:
+                self.setToolTip(
+                    f"Outro Mix Zone (Best Mix marker: {fmt_time(self.best_mix_time)})"
+                )
+        else:
+            self.setToolTip("")
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+        rail_h = 4
+        rail_y = (h - rail_h) // 2
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#232325"))
+        painter.drawRoundedRect(0, rail_y, w, rail_h, 2.0, 2.0)
+
+        if self.duration > 0.0 and w > 8:
+            # Sweet-spot mix zone highlight on the rail
+            if self.best_mix_time > 0.0:
+                zone_start = max(0, min(w - 2, int((self.best_mix_time / self.duration) * w)))
+                sweet_len = max(5.0, min(self.mix_window_sec * 0.45, 9.0))
+                zone_end_t = min(self.duration, self.best_mix_time + sweet_len)
+                zone_end = max(zone_start + 4, min(w, int((zone_end_t / self.duration) * w)))
+                zone_color = QColor("#4cc38a" if self.in_sweet_spot else "#22d3ee")
+                zone_color.setAlpha(155 if self.in_sweet_spot else 85)
+                painter.setBrush(zone_color)
+                painter.drawRoundedRect(zone_start, rail_y, zone_end - zone_start, rail_h, 2.0, 2.0)
+
+            # Playback progress fill
+            prog_ratio = max(0.0, min(1.0, self.current_time / self.duration))
+            prog_w = int(prog_ratio * w)
+            if prog_w > 0:
+                painter.setBrush(QColor("#ff4d6d"))
+                painter.drawRoundedRect(0, rail_y, prog_w, rail_h, 2.0, 2.0)
+
+            # Best Mix Now cue marker (vertical tick + top diamond cap)
+            if self.best_mix_time > 0.0:
+                mx = max(4, min(w - 5, int((self.best_mix_time / self.duration) * w)))
+                marker_hex = "#4cc38a" if self.in_sweet_spot else "#22d3ee"
+                if self.in_sweet_spot:
+                    glow = QColor(marker_hex)
+                    glow.setAlpha(75)
+                    painter.setBrush(glow)
+                    painter.drawEllipse(QPointF(mx + 0.5, rail_y + rail_h / 2.0), 6.5, 6.5)
+
+                painter.setBrush(QColor(marker_hex))
+                painter.drawRoundedRect(mx - 1, rail_y - 2, 2, rail_h + 4, 1.0, 1.0)
+                diamond = QPolygonF(
+                    [
+                        QPointF(mx, rail_y - 5),
+                        QPointF(mx + 3.5, rail_y - 2),
+                        QPointF(mx, rail_y + 1),
+                        QPointF(mx - 3.5, rail_y - 2),
+                    ]
+                )
+                painter.drawPolygon(diamond)
+
+        painter.end()
+
+
 class SilentWebPage(QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
         pass
@@ -1683,24 +1804,7 @@ class CrossfaderWindow(QMainWindow):
         title_row.addStretch()
         title_row.addWidget(self.time_lbl)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
-        self.progress.setStyleSheet(
-            """
-            QProgressBar {
-                background-color: #232325;
-                border-radius: 2px;
-                border: none;
-            }
-            QProgressBar::chunk {
-                background-color: #ff4d6d;
-                border-radius: 2px;
-            }
-            """
-        )
+        self.progress = TimelineBar()
 
         info_col.addLayout(title_row)
         info_col.addWidget(self.progress)
@@ -2463,13 +2567,55 @@ class CrossfaderWindow(QMainWindow):
         meta_prefix = f"{' • '.join(live_tags)}  |  " if live_tags else ""
 
         if st.duration > 0:
+            smart_fade = self._get_target_outro_window(st)
+            best_mix_time = compute_best_mix_time(st.duration, smart_fade, disp_bpm)
             self.time_lbl.setText(
                 f"{meta_prefix}{fmt_time(st.current_time)} / {fmt_time(st.duration)} (-{fmt_time(st.remaining)})"
             )
-            self.progress.setValue(int((st.current_time / st.duration) * 1000))
+            self.progress.setState(
+                st.current_time, st.duration, best_mix_time, smart_fade, self.is_fading
+            )
         else:
             self.time_lbl.setText("0:00 / 0:00")
-            self.progress.setValue(0)
+            self.progress.setState(0.0, 0.0, 0.0, 0.0, self.is_fading)
+
+        sweet_active = self.progress.in_sweet_spot and not st.paused and not st.is_ad
+        if getattr(self, "_mix_sweet_spot_active", None) != sweet_active:
+            self._mix_sweet_spot_active = sweet_active
+            if sweet_active:
+                self.mix_now_btn.setText("Mix Now!  Ctrl+M")
+                self.mix_now_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background-color: #4cc38a;
+                        color: #0b1410;
+                        border: none;
+                        border-radius: 8px;
+                        padding: 0px 14px;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                    QPushButton:hover { background-color: #6ee7b7; }
+                    QPushButton:pressed { background-color: #34d399; }
+                    """
+                )
+            else:
+                self.mix_now_btn.setText("Mix Now   Ctrl+M")
+                self.mix_now_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background-color: #ededed;
+                        color: #0f0f10;
+                        border: none;
+                        border-radius: 8px;
+                        padding: 0px 14px;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover { background-color: #ffffff; }
+                    QPushButton:pressed { background-color: #d4d4d8; }
+                    """
+                )
 
     def _preload_outgoing_tail(self):
         act = self.states["A"]
