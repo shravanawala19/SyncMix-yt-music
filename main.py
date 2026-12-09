@@ -17,8 +17,8 @@ import sys
 import time
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import QPointF, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPolygonF, QShortcut
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
@@ -88,17 +88,19 @@ WARMUP_LEAD_SEC = 6.0
 SILENCE_RMS_THRESHOLD = 0.008      # ~ -42 dBFS: audio below this counts as silent
 SILENCE_RESUME_THRESHOLD = 0.014   # ~ -37 dBFS: hysteresis to reset silence timer
 AUDIBLE_CONFIRM_RMS = 0.015        # ~ -36.5 dBFS: require real audio before allowing silence trigger
-SILENCE_HOLD_SEC = 1.6             # Continuous silence duration required before triggering mix
+SILENCE_HOLD_SEC = 1.0             # Continuous silence duration required before triggering mix
 SILENCE_MIN_ELAPSED_SEC = 20.0     # Never trigger during track intros / first 20s
 SILENCE_MIN_PROGRESS = 0.55        # Allow silence mix once past 55% of track OR within last 45s
 SILENCE_OUTRO_WINDOW_SEC = 45.0
 
 # Apple-AutoMix-style real-time energy-drop, intro-skip, loudness & BPM/key thresholds
-OUTRO_DROP_RATIO = 0.32            # Energy < 32% of song's own average energy = quiet outro phrase
+OUTRO_DROP_RATIO = 0.45            # Energy < 45% of song's own average energy = music started fading
+OUTRO_FADE_SLOPE_RATIO = 0.62      # Detect active downward fade-out below 62% of body energy
 OUTRO_DROP_MIN_AVG_RMS = 0.04      # Only detect energy drop on tracks with clear body energy
-OUTRO_DROP_HOLD_SEC = 2.8          # Sustained low-energy outro duration before triggering mix
-OUTRO_DROP_MIN_PROGRESS = 0.65     # Allow energy-drop mix in final 35% OR last 35s
+OUTRO_DROP_HOLD_SEC = 1.2          # Sustained fade-out duration before triggering mix
+OUTRO_DROP_MIN_PROGRESS = 0.65     # Allow fade-out mix in final 35% OR last 35s
 OUTRO_DROP_WINDOW_SEC = 35.0
+ABRUPT_END_FALLBACK_SEC = 2.5      # Safety tail mix only if song ends abruptly without fading/silence
 INTRO_SKIP_STEP_SEC = 2.0          # Fast-cue step over silent intros on incoming deck
 INTRO_SKIP_MAX_SEC = 8.0           # Cap intro-skip so we never skip past a real opening verse
 TARGET_LOUDNESS_RMS = 0.16         # Apple Sound-Check style target RMS loudness
@@ -776,6 +778,8 @@ class SilenceTracker:
     silence_elapsed: float = 0.0
     outro_drop_elapsed: float = 0.0
     body_avg_rms: float = 0.0
+    smooth_rms: float = 0.0
+    prev_smooth_rms: float = 0.0
     vocal_avg_mid: float = 0.0
     trigger_kind: str = ""
     last_track_time: float = 0.0
@@ -787,6 +791,8 @@ class SilenceTracker:
         self.silence_elapsed = 0.0
         self.outro_drop_elapsed = 0.0
         self.body_avg_rms = 0.0
+        self.smooth_rms = 0.0
+        self.prev_smooth_rms = 0.0
         self.vocal_avg_mid = 0.0
         self.trigger_kind = ""
         self.last_track_time = 0.0
@@ -869,16 +875,27 @@ class SilenceTracker:
             self.trigger_kind = "silence"
             return True
 
-        # 2. Outro phrase energy-drop detection (Apple AutoMix-style chorus->outro drop)
+        # 2. Outro fade-out detection (music starts fading or drops at the ending)
+        self.prev_smooth_rms = self.smooth_rms if self.smooth_rms > 0.0 else st.audio_rms
+        self.smooth_rms = (
+            self.smooth_rms * 0.72 + st.audio_rms * 0.28
+            if self.smooth_rms > 0.0
+            else st.audio_rms
+        )
         in_outro_zone = (
             st.current_time >= st.duration * OUTRO_DROP_MIN_PROGRESS
             or st.remaining <= OUTRO_DROP_WINDOW_SEC
         )
         ref_rms = max(self.body_avg_rms, st.loudness_rms)
         if in_outro_zone and ref_rms >= OUTRO_DROP_MIN_AVG_RMS:
-            if st.audio_rms < ref_rms * OUTRO_DROP_RATIO:
+            is_fading_down = (
+                st.remaining <= 25.0
+                and self.smooth_rms < ref_rms * OUTRO_FADE_SLOPE_RATIO
+                and self.smooth_rms <= self.prev_smooth_rms * 0.985
+            )
+            if st.audio_rms < ref_rms * OUTRO_DROP_RATIO or is_fading_down:
                 self.outro_drop_elapsed += dt
-            elif st.audio_rms >= ref_rms * (OUTRO_DROP_RATIO + 0.12):
+            elif st.audio_rms >= ref_rms * (OUTRO_FADE_SLOPE_RATIO + 0.08):
                 self.outro_drop_elapsed = 0.0
         else:
             self.outro_drop_elapsed = 0.0
@@ -1277,6 +1294,185 @@ class MiniVisualizerWidget(QWidget):
                 pc.setAlpha(210)
                 painter.setBrush(pc)
                 painter.drawRoundedRect(x, peak_y, bar_w, 2, 1.0, 1.0)
+        painter.end()
+
+
+def analyze_best_mix_point(
+    duration: float,
+    smart_fade: float,
+    out_bpm: float,
+    out_key: str,
+    in_bpm: float,
+    in_key: str,
+    has_next: bool,
+    cached_outro_sec: float = 0.0,
+    cached_in_intro_sec: float = 0.0,
+) -> tuple[float, float, str]:
+    """Analyze current + next song to recommend the best DJ timestamp to press Mix Now.
+
+    Returns (best_mix_time_sec, sweet_window_sec, reason_label).
+    """
+    if duration <= 12.0:
+        return 0.0, 0.0, ""
+
+    overlap, key_score = compute_apple_automix_overlap(
+        out_bpm, in_bpm, out_key, in_key, duration
+    )
+    base_fade = max(5.0, smart_fade if smart_fade > 0.0 else overlap)
+    large_gap = has_next and is_large_bpm_gap(out_bpm, in_bpm)
+
+    if large_gap:
+        # Large BPM gap -> tighter studio-wash transition near the outro
+        target_lead = max(5.5, min(base_fade * 0.85, 11.0))
+        reason = f"Studio Wash ({int(round(out_bpm))}->{int(round(in_bpm))} BPM)"
+    elif has_next and key_score >= 0.8:
+        # Harmonic match + close BPM -> smooth longer phrase blend
+        target_lead = max(8.0, min(base_fade * 1.05, 18.0))
+        reason = f"Harmonic Match ({out_key}->{in_key}, {int(round(out_bpm))}->{int(round(in_bpm))} BPM)"
+    elif has_next and key_score < 0.0:
+        # Key clash -> tighter outro exit so vocals/harmonies don't collide
+        target_lead = max(5.5, min(base_fade * 0.85, 11.0))
+        reason = f"Clean Exit ({out_key}->{in_key} clash)"
+    elif has_next:
+        target_lead = max(7.0, min(base_fade, 15.0))
+        reason = f"Smooth Blend ({int(round(out_bpm))}->{int(round(in_bpm))} BPM)"
+    else:
+        target_lead = max(6.0, min(base_fade, 14.0))
+        reason = "Outro Phrase Cue"
+
+    # Account for known incoming intro length (start slightly earlier if next track has a short/clean intro)
+    if cached_in_intro_sec > 0.5:
+        target_lead = max(5.0, min(target_lead + min(cached_in_intro_sec * 0.35, 3.0), duration * 0.35))
+
+    raw_mix = max(0.0, duration - target_lead)
+
+    # Bias toward a previously learned natural outro energy drop if close
+    if duration * 0.55 <= cached_outro_sec <= (duration - 5.0):
+        if abs(cached_outro_sec - raw_mix) <= 12.0:
+            raw_mix = cached_outro_sec
+
+    # Snap to nearest 4-bar (16-beat) musical phrase boundary when BPM is known
+    best_t = raw_mix
+    if out_bpm >= 70.0:
+        phrase_sec = (60.0 / out_bpm) * 16.0
+        snapped = round(raw_mix / phrase_sec) * phrase_sec
+        min_t = duration * 0.55
+        max_t = max(min_t, duration - 5.0)
+        if min_t <= snapped <= max_t and abs(snapped - raw_mix) <= phrase_sec * 0.45:
+            best_t = snapped
+
+    best_t = max(duration * 0.50, min(duration - 5.0, best_t))
+    sweet_window = max(5.0, min(target_lead * 0.45, 9.0))
+    return best_t, sweet_window, reason
+
+
+class MixTimelineBar(QWidget):
+    """Playback progress rail with a DJ 'Best Mix Now' cue marker and sweet-spot zone."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(14)
+        self.setMouseTracking(True)
+        self.current_time: float = 0.0
+        self.duration: float = 0.0
+        self.best_mix_time: float = 0.0
+        self.sweet_window_sec: float = 0.0
+        self.in_sweet_spot: bool = False
+        self.is_fading: bool = False
+
+    def setState(
+        self,
+        current_time: float,
+        duration: float,
+        best_mix_time: float,
+        sweet_window_sec: float,
+        is_fading: bool,
+        reason: str = "",
+        next_title: str = "",
+    ) -> None:
+        self.current_time = max(0.0, current_time)
+        self.duration = max(0.0, duration)
+        self.best_mix_time = max(0.0, best_mix_time)
+        self.sweet_window_sec = max(0.0, sweet_window_sec)
+        self.is_fading = is_fading
+        self.in_sweet_spot = (
+            not is_fading
+            and self.duration > 12.0
+            and self.best_mix_time > 0.0
+            and (self.best_mix_time - 2.0) <= self.current_time <= (self.best_mix_time + self.sweet_window_sec)
+        )
+        if self.duration > 12.0 and self.best_mix_time > 0.0:
+            next_part = f' -> "{next_title}"' if next_title else ""
+            reason_part = f" • {reason}" if reason else ""
+            if self.in_sweet_spot:
+                self.setToolTip(
+                    f"Perfect Mix Window! Press Mix Now (Ctrl+M){reason_part}{next_part}"
+                )
+            elif self.current_time < self.best_mix_time:
+                wait_s = max(0.0, self.best_mix_time - self.current_time)
+                self.setToolTip(
+                    f"Best Mix Now: {fmt_time(self.best_mix_time)} (in {fmt_time(wait_s)}){reason_part}{next_part}"
+                )
+            else:
+                self.setToolTip(
+                    f"Outro Mix Zone (Best Mix was {fmt_time(self.best_mix_time)}){reason_part}{next_part}"
+                )
+        else:
+            self.setToolTip("")
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+        rail_h = 4
+        rail_y = (h - rail_h) // 2
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#232325"))
+        painter.drawRoundedRect(0, rail_y, w, rail_h, 2.0, 2.0)
+
+        if self.duration > 0.0 and w > 8:
+            # Sweet-spot mix zone highlight on the rail
+            if self.best_mix_time > 0.0:
+                zone_start = max(0, min(w - 2, int((self.best_mix_time / self.duration) * w)))
+                zone_end_t = min(self.duration, self.best_mix_time + max(4.0, self.sweet_window_sec))
+                zone_end = max(zone_start + 4, min(w, int((zone_end_t / self.duration) * w)))
+                zone_color = QColor("#4cc38a" if self.in_sweet_spot else "#22d3ee")
+                zone_color.setAlpha(165 if self.in_sweet_spot else 90)
+                painter.setBrush(zone_color)
+                painter.drawRoundedRect(zone_start, rail_y, zone_end - zone_start, rail_h, 2.0, 2.0)
+
+            # Playback progress fill
+            prog_ratio = max(0.0, min(1.0, self.current_time / self.duration))
+            prog_w = int(prog_ratio * w)
+            if prog_w > 0:
+                painter.setBrush(QColor("#ff4d6d"))
+                painter.drawRoundedRect(0, rail_y, prog_w, rail_h, 2.0, 2.0)
+
+            # Best Mix Now cue marker (vertical tick + diamond cap)
+            if self.best_mix_time > 0.0:
+                mx = max(4, min(w - 5, int((self.best_mix_time / self.duration) * w)))
+                marker_hex = "#4cc38a" if self.in_sweet_spot else "#22d3ee"
+                if self.in_sweet_spot:
+                    glow = QColor(marker_hex)
+                    glow.setAlpha(80)
+                    painter.setBrush(glow)
+                    painter.drawEllipse(QPointF(mx + 0.5, rail_y + rail_h / 2.0), 6.5, 6.5)
+
+                painter.setBrush(QColor(marker_hex))
+                painter.drawRoundedRect(mx - 1, rail_y - 2, 2, rail_h + 4, 1.0, 1.0)
+                diamond = QPolygonF(
+                    [
+                        QPointF(mx, rail_y - 5),
+                        QPointF(mx + 3.5, rail_y - 2),
+                        QPointF(mx, rail_y + 1),
+                        QPointF(mx - 3.5, rail_y - 2),
+                    ]
+                )
+                painter.drawPolygon(diamond)
+
         painter.end()
 
 
@@ -1683,24 +1879,7 @@ class CrossfaderWindow(QMainWindow):
         title_row.addStretch()
         title_row.addWidget(self.time_lbl)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
-        self.progress.setStyleSheet(
-            """
-            QProgressBar {
-                background-color: #232325;
-                border-radius: 2px;
-                border: none;
-            }
-            QProgressBar::chunk {
-                background-color: #ff4d6d;
-                border-radius: 2px;
-            }
-            """
-        )
+        self.progress = MixTimelineBar()
 
         info_col.addLayout(title_row)
         info_col.addWidget(self.progress)
@@ -2463,13 +2642,87 @@ class CrossfaderWindow(QMainWindow):
         meta_prefix = f"{' • '.join(live_tags)}  |  " if live_tags else ""
 
         if st.duration > 0:
-            self.time_lbl.setText(
-                f"{meta_prefix}{fmt_time(st.current_time)} / {fmt_time(st.duration)} (-{fmt_time(st.remaining)})"
+            smart_fade = self._get_target_outro_window(st)
+            out_bpm = self._resolve_bpm(st)
+            out_key = self._resolve_key(st)
+            has_next = bool(st.next_video_id or st.next_title)
+            if has_next:
+                in_bpm, in_key = self._resolve_next_bpm_key(
+                    st.next_video_id or f"{st.video_id}_next",
+                    st.next_title or "",
+                    st.duration,
+                )
+                cached_next = self.track_cache.get(st.next_video_id)
+                cached_in_intro = float(cached_next.get("intro_sec", 0.0) or 0.0)
+            else:
+                in_bpm, in_key = out_bpm, out_key
+                cached_in_intro = 0.0
+            cached_outro = float(cached.get("outro_sec", 0.0) or 0.0)
+            best_mix_time, sweet_window, mix_reason = analyze_best_mix_point(
+                st.duration,
+                smart_fade,
+                out_bpm,
+                out_key,
+                in_bpm,
+                in_key,
+                has_next,
+                cached_outro_sec=cached_outro,
+                cached_in_intro_sec=cached_in_intro,
             )
-            self.progress.setValue(int((st.current_time / st.duration) * 1000))
+            cue_tag = f"  |  Mix @ {fmt_time(best_mix_time)}" if best_mix_time > 0.0 else ""
+            self.time_lbl.setText(
+                f"{meta_prefix}{fmt_time(st.current_time)} / {fmt_time(st.duration)} (-{fmt_time(st.remaining)}){cue_tag}"
+            )
+            self.progress.setState(
+                st.current_time,
+                st.duration,
+                best_mix_time,
+                sweet_window,
+                self.is_fading,
+                reason=mix_reason,
+                next_title=st.next_title or "",
+            )
         else:
             self.time_lbl.setText("0:00 / 0:00")
-            self.progress.setValue(0)
+            self.progress.setState(0.0, 0.0, 0.0, 0.0, self.is_fading)
+
+        sweet_active = self.progress.in_sweet_spot and not st.paused and not st.is_ad
+        if getattr(self, "_mix_sweet_spot_active", None) != sweet_active:
+            self._mix_sweet_spot_active = sweet_active
+            if sweet_active:
+                self.mix_now_btn.setText("Mix Now!  Ctrl+M")
+                self.mix_now_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background-color: #4cc38a;
+                        color: #0b1410;
+                        border: none;
+                        border-radius: 8px;
+                        padding: 0px 14px;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                    QPushButton:hover { background-color: #6ee7b7; }
+                    QPushButton:pressed { background-color: #34d399; }
+                    """
+                )
+            else:
+                self.mix_now_btn.setText("Mix Now   Ctrl+M")
+                self.mix_now_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background-color: #ededed;
+                        color: #0f0f10;
+                        border: none;
+                        border-radius: 8px;
+                        padding: 0px 14px;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover { background-color: #ffffff; }
+                    QPushButton:pressed { background-color: #d4d4d8; }
+                    """
+                )
 
     def _preload_outgoing_tail(self):
         act = self.states["A"]
@@ -2572,27 +2825,21 @@ class CrossfaderWindow(QMainWindow):
         if self.manual_mix_pending and act.remaining > 0.5:
             self.manual_mix_pending = False
             self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="manual")
-        elif act.remaining <= smart_fade and act.remaining > 0.2:
-            # Wait for strong final chorus vocals to dip into outro before melting in (with safe floor)
-            vocal_floor = max(9.5, smart_fade * 0.55)
-            vocal_thresh = max(0.24, self.silence_tracker.vocal_avg_mid * 0.92)
-            if (
-                self._is_apple_automix()
-                and act.remaining > vocal_floor
-                and act.audio_ready
-                and act.mid_energy > vocal_thresh
-            ):
-                return
-            self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="time")
         elif (
             self.silence_cb.isChecked()
             and self.silence_tracker.is_triggered()
             and act.remaining > 0.5
         ):
+            # Ending fade-out or silent part detected -> start mixing right at that moment
             reason = self.silence_tracker.trigger_kind or "silence"
-            # Outro energy-drop phrase trigger belongs specifically to Apple AutoMix
-            if reason == "silence" or self._is_apple_automix():
-                self._trigger_spotify_crossfade(act, smart_fade, trigger_reason=reason)
+            self._trigger_spotify_crossfade(act, smart_fade, trigger_reason=reason)
+        elif act.audio_ready and self.silence_cb.isChecked():
+            # Live audio is monitored: do not cut off loud endings early; only fallback at abrupt end
+            if 0.2 < act.remaining <= ABRUPT_END_FALLBACK_SEC:
+                self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="time")
+        elif act.remaining <= smart_fade and act.remaining > 0.2:
+            # Fallback when live audio RMS is unavailable or silence detection is unchecked
+            self._trigger_spotify_crossfade(act, smart_fade, trigger_reason="time")
 
     def _mute_and_advance_main_deck(self):
         if not self.is_fading:
